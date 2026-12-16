@@ -937,3 +937,208 @@ fn raw_field_name_matches_serde() {
 fn raw_variant_name_matches_serde() {
     assert_matches_serde(RawVariant::r#match);
 }
+
+#[cfg(feature = "std")]
+mod allocations {
+    use core::cell::Cell;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    struct CountingAllocator;
+
+    std::thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+    }
+
+    pub fn live() -> isize {
+        LIVE.with(Cell::get)
+    }
+
+    // SAFETY: forwards to `System`, which upholds the contract of `GlobalAlloc`
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            LIVE.with(|live| live.set(live.get() + 1));
+            // SAFETY: the caller upholds the contract of `GlobalAlloc::alloc`
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            LIVE.with(|live| live.set(live.get() - 1));
+            // SAFETY: the caller upholds the contract of `GlobalAlloc::dealloc`
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+}
+
+macro_rules! many_fields {
+    ($name:ident: $($field:ident)*) => {
+        #[derive(Reflect)]
+        struct $name {
+            $($field: u8,)*
+        }
+    };
+}
+
+// More than 64 fields, which doesn't fit in the deserializer's inline set of initialized fields
+many_fields!(ManyFields:
+    f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23
+    f24 f25 f26 f27 f28 f29 f30 f31 f32 f33 f34 f35 f36 f37 f38 f39 f40 f41 f42 f43 f44
+    f45 f46 f47 f48 f49 f50 f51 f52 f53 f54 f55 f56 f57 f58 f59 f60 f61 f62 f63 f64
+);
+
+#[test]
+#[cfg(feature = "std")]
+fn many_fields_from_a_map_do_not_leak() {
+    let mut registry = TypeRegistry::new();
+    registry.register::<ManyFields>();
+    let fields: Vec<String> = (0..65).map(|i| format!("\"f{i}\":{i}")).collect();
+    let json = format!("{{{}}}", fields.join(","));
+    let deserialize =
+        || deserialize_json(TypedReflectDeserializer::of::<ManyFields>(&registry), &json).unwrap();
+
+    // The first call also fills lazily created caches that are never freed
+    drop(deserialize());
+    let before = allocations::live();
+    drop(deserialize());
+    assert_eq!(allocations::live(), before);
+}
+
+static COUNTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Reflect)]
+struct Counted(u32);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        COUNTED_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Reflect)]
+struct CountedPair(Counted, Counted);
+
+#[derive(Reflect)]
+struct CountedStruct {
+    first: Counted,
+    second: Counted,
+}
+
+/// A source of values that fails right after it produces the first item of a sequence or map, like
+/// a format that fails while checking what follows an item.
+struct FailsAfterFirstItem;
+
+struct Items;
+
+impl<'de> ::serde::Deserializer<'de> for FailsAfterFirstItem {
+    type Error = ::serde::de::value::Error;
+
+    fn deserialize_any<V: ::serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_u32(1)
+    }
+
+    fn deserialize_newtype_struct<V: ::serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: ::serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_seq(Items)
+    }
+
+    fn deserialize_tuple<V: ::serde::de::Visitor<'de>>(
+        self,
+        _: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_seq(Items)
+    }
+
+    fn deserialize_tuple_struct<V: ::serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_seq(Items)
+    }
+
+    fn deserialize_struct<V: ::serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_map(Items)
+    }
+
+    ::serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct map enum identifier ignored_any
+    }
+}
+
+impl<'de> ::serde::de::SeqAccess<'de> for Items {
+    type Error = ::serde::de::value::Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        seed.deserialize(FailsAfterFirstItem)?;
+        Err(::serde::de::Error::custom("fails after the first item"))
+    }
+}
+
+impl<'de> ::serde::de::MapAccess<'de> for Items {
+    type Error = ::serde::de::value::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        seed.deserialize(::serde::de::value::StrDeserializer::new("first"))
+            .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        seed.deserialize(FailsAfterFirstItem)?;
+        Err(::serde::de::Error::custom("fails after the first item"))
+    }
+}
+
+#[test]
+fn values_are_dropped_when_the_format_fails_after_an_item() {
+    let registry = TypeRegistry::new();
+    let drops = |ty| {
+        COUNTED_DROPS.store(0, Ordering::Relaxed);
+        let error = TypedReflectDeserializer::new(ty, &registry)
+            .deserialize(FailsAfterFirstItem)
+            .unwrap_err();
+        assert!(error.to_string().contains("fails after the first item"));
+        COUNTED_DROPS.load(Ordering::Relaxed)
+    };
+
+    // The first item is initialized in place before the failure, in a struct field, an array
+    // item, a list item and a field of a struct that is deserialized from a map
+    let actual = [
+        drops(CountedPair::TYPE),
+        drops(<[Counted; 2]>::TYPE),
+        drops(<Vec<Counted>>::TYPE),
+        drops(CountedStruct::TYPE),
+    ];
+    assert_eq!(actual, [1, 1, 1, 1]);
+}
